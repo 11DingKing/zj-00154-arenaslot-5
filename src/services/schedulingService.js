@@ -13,19 +13,44 @@ const {
 const REST_INTERVAL_DEFAULT = 20;
 const VENUE_OVERLOAD_THRESHOLD = 0.9;
 
-async function logConflict(type, message, sessionId = null) {
+const EVENT_TYPE_PRIORITY = {
+  AWARD: 1,
+  COMPETITION: 2,
+  WARMUP: 3,
+};
+
+const EVENT_TYPE_LABEL = {
+  AWARD: "颁奖仪式",
+  COMPETITION: "比赛",
+  WARMUP: "热身彩排",
+};
+
+function getEventTypePriority(eventType) {
+  return EVENT_TYPE_PRIORITY[eventType] ?? 2;
+}
+
+function isHigherPriority(newEventType, existingEventType) {
+  return getEventTypePriority(newEventType) < getEventTypePriority(existingEventType);
+}
+
+async function logConflict(type, message, sessionId = null, scheduleId = null, cause = "NORMAL") {
   await prisma.conflictLog.create({
-    data: { type, message, sessionId },
+    data: { type, message, sessionId, scheduleId, cause },
   });
 }
 
-async function logAlert(type, level, message, venueId = null, date = null) {
+async function logAlert(type, level, message, venueId = null, date = null, scheduleId = null, cause = "NORMAL") {
   await prisma.alertLog.create({
-    data: { type, level, message, venueId, date },
+    data: { type, level, message, venueId, date, scheduleId, cause },
   });
+}
+
+async function logPreemption(data) {
+  await prisma.preemptionLog.create({ data });
 }
 
 async function getTeamPlayerIds(teamId) {
+  if (!teamId) return [];
   const members = await prisma.teamPlayer.findMany({
     where: { teamId },
     select: { playerId: true },
@@ -33,29 +58,127 @@ async function getTeamPlayerIds(teamId) {
   return members.map((m) => m.playerId);
 }
 
-async function checkVenueConflict(
+async function getTeamPlayerIdsWithTx(tx, teamId) {
+  if (!teamId) return [];
+  const members = await tx.teamPlayer.findMany({
+    where: { teamId },
+    select: { playerId: true },
+  });
+  return members.map((m) => m.playerId);
+}
+
+async function findOverlappingSchedules(
+  tx,
   venueId,
   startTime,
   endTime,
   excludeScheduleId = null,
 ) {
+  const allSchedules = await tx.schedule.findMany({
+    where: {
+      venueId,
+      id: excludeScheduleId ? { not: excludeScheduleId } : undefined,
+    },
+    include: { session: true },
+  });
+
+  const newStart = dayjs(startTime);
+  const newEnd = dayjs(endTime);
+  const overlapping = [];
+
+  for (const sch of allSchedules) {
+    const schStart = dayjs(sch.startTime);
+    const schEnd = dayjs(sch.endTime);
+    const hasOverlap = newStart.isBefore(schEnd) && newEnd.isAfter(schStart);
+    if (hasOverlap) {
+      overlapping.push(sch);
+    }
+  }
+  return overlapping;
+}
+
+async function checkVenueConflict(
+  venueId,
+  startTime,
+  endTime,
+  excludeScheduleId = null,
+  eventType = "COMPETITION",
+) {
   const venue = await prisma.venue.findUnique({ where: { id: venueId } });
   if (!venue) return { valid: false, reason: "场地不存在" };
 
   const maxConcurrent = venue.maxConcurrentGroups;
+  const overlapping = await findOverlappingSchedules(
+    prisma,
+    venueId,
+    startTime,
+    endTime,
+    excludeScheduleId,
+  );
 
-  const overlapping = await prisma.schedule.findMany({
-    where: {
-      venueId,
-      id: excludeScheduleId ? { not: excludeScheduleId } : undefined,
-      AND: [{ startTime: { lt: endTime } }, { endTime: { gt: startTime } }],
-    },
-  });
+  const lowerPriorityOverlapping = overlapping.filter(
+    (sch) => isHigherPriority(eventType, sch.eventType),
+  );
+  const sameOrHigherOverlapping = overlapping.filter(
+    (sch) => !isHigherPriority(eventType, sch.eventType),
+  );
 
-  if (overlapping.length >= maxConcurrent) {
+  if (sameOrHigherOverlapping.length >= maxConcurrent) {
+    const names = sameOrHigherOverlapping
+      .map((s) => s.session?.name)
+      .filter(Boolean);
     return {
       valid: false,
-      reason: `场地${venue.name}该时段已同时安排${overlapping.length}个场次，已达最大并发数${maxConcurrent}`,
+      reason: `场地${venue.name}该时段已同时安排${sameOrHigherOverlapping.length}个同等或更高优先级场次(${names.join(", ")})，时间存在交叉，已达最大并发数${maxConcurrent}`,
+      type: "VENUE_CONFLICT",
+      preemptable: false,
+      overlappingSchedules: sameOrHigherOverlapping,
+    };
+  }
+
+  if (overlapping.length >= maxConcurrent && lowerPriorityOverlapping.length > 0) {
+    const names = overlapping
+      .map((s) => `${s.session?.name}(${EVENT_TYPE_LABEL[s.eventType] || s.eventType})`)
+      .filter(Boolean);
+    return {
+      valid: false,
+      reason: `场地${venue.name}该时段已有${overlapping.length}个场次(${names.join(", ")})，但其中${lowerPriorityOverlapping.length}个为低优先级，可尝试抢占`,
+      type: "VENUE_CONFLICT",
+      preemptable: true,
+      overlappingSchedules: overlapping,
+      lowerPrioritySchedules: lowerPriorityOverlapping,
+    };
+  }
+
+  return { valid: true };
+}
+
+async function checkVenueConflictWithTx(
+  tx,
+  venueId,
+  startTime,
+  endTime,
+  excludeScheduleId = null,
+) {
+  const venue = await tx.venue.findUnique({ where: { id: venueId } });
+  if (!venue) return { valid: false, reason: "场地不存在" };
+
+  const maxConcurrent = venue.maxConcurrentGroups;
+  const overlapping = await findOverlappingSchedules(
+    tx,
+    venueId,
+    startTime,
+    endTime,
+    excludeScheduleId,
+  );
+
+  if (overlapping.length >= maxConcurrent) {
+    const names = overlapping
+      .map((s) => s.session?.name)
+      .filter(Boolean);
+    return {
+      valid: false,
+      reason: `场地${venue.name}该时段已同时安排${overlapping.length}个场次(${names.join(", ")})，时间存在交叉，已达最大并发数${maxConcurrent}`,
       type: "VENUE_CONFLICT",
     };
   }
@@ -69,6 +192,8 @@ async function checkPlayerRest(
   endTime,
   excludeScheduleId = null,
 ) {
+  if (!session || !session.teamId) return { valid: true };
+
   const playerIds = await getTeamPlayerIds(session.teamId);
   if (playerIds.length === 0) return { valid: true };
 
@@ -76,6 +201,7 @@ async function checkPlayerRest(
     where: { id: session.categoryId },
   });
   const restInterval = category?.restInterval || REST_INTERVAL_DEFAULT;
+  if (restInterval === 0) return { valid: true };
 
   const allSessionsForPlayers = await prisma.session.findMany({
     where: {
@@ -89,52 +215,126 @@ async function checkPlayerRest(
     include: { schedules: true },
   });
 
+  const newStart = dayjs(startTime);
+  const newEnd = dayjs(endTime);
+
   for (const s of allSessionsForPlayers) {
     for (const sch of s.schedules) {
       if (excludeScheduleId && sch.id === excludeScheduleId) continue;
 
       const schStart = dayjs(sch.startTime);
       const schEnd = dayjs(sch.endTime);
-      const newStart = dayjs(startTime);
-      const newEnd = dayjs(endTime);
 
-      if (newStart.isBefore(schEnd) && newEnd.isAfter(schStart)) {
+      const hasOverlap = newStart.isBefore(schEnd) && newEnd.isAfter(schStart);
+      if (hasOverlap) {
         const commonPlayers = await getCommonPlayers(session.teamId, s.teamId);
         return {
           valid: false,
-          reason: `选手 ${commonPlayers.map((p) => p.name).join(", ")} 的场次时间重叠(${formatDateTime(sch.startTime)}-${formatDateTime(sch.endTime)} 与 ${formatDateTime(startTime)}-${formatDateTime(endTime)})`,
+          reason: `选手 ${commonPlayers.map((p) => p.name).join(", ")} 的场次时间存在交叉(本场: ${newStart.format("HH:mm")}-${newEnd.format("HH:mm")}, 已有场次: ${schStart.format("HH:mm")}-${schEnd.format("HH:mm")})`,
           type: "PLAYER_REST",
         };
       }
 
-      if (!newStart.isBefore(schEnd)) {
-        const actualBeforeGap = Math.abs(newStart.diff(schEnd, "minute"));
-        if (actualBeforeGap < restInterval) {
-          const commonPlayers = await getCommonPlayers(
-            session.teamId,
-            s.teamId,
-          );
-          return {
-            valid: false,
-            reason: `选手 ${commonPlayers.map((p) => p.name).join(", ")} 比赛间隔仅${actualBeforeGap}分钟(前一场${formatDateTime(sch.startTime)}-${formatDateTime(sch.endTime)}结束)，不足${restInterval}分钟休息间隔`,
-            type: "PLAYER_REST",
-          };
-        }
+      const beforeGap = newStart.diff(schEnd, "minute");
+      if (
+        (newStart.isAfter(schEnd) || newStart.isSame(schEnd)) &&
+        beforeGap < restInterval
+      ) {
+        const commonPlayers = await getCommonPlayers(session.teamId, s.teamId);
+        return {
+          valid: false,
+          reason: `选手 ${commonPlayers.map((p) => p.name).join(", ")} 比赛间隔仅${beforeGap}分钟(上一场 ${schStart.format("HH:mm")}-${schEnd.format("HH:mm")} 结束, 本场 ${newStart.format("HH:mm")} 开始), 不足${restInterval}分钟休息间隔`,
+          type: "PLAYER_REST",
+        };
       }
 
-      if (!newEnd.isAfter(schStart)) {
-        const actualAfterGap = Math.abs(schStart.diff(newEnd, "minute"));
-        if (actualAfterGap < restInterval) {
-          const commonPlayers = await getCommonPlayers(
-            session.teamId,
-            s.teamId,
-          );
-          return {
-            valid: false,
-            reason: `选手 ${commonPlayers.map((p) => p.name).join(", ")} 比赛间隔仅${actualAfterGap}分钟(后一场${formatDateTime(sch.startTime)}-${formatDateTime(sch.endTime)}开始)，不足${restInterval}分钟休息间隔`,
-            type: "PLAYER_REST",
-          };
-        }
+      const afterGap = schStart.diff(newEnd, "minute");
+      if (
+        (newEnd.isBefore(schStart) || newEnd.isSame(schStart)) &&
+        afterGap < restInterval
+      ) {
+        const commonPlayers = await getCommonPlayers(session.teamId, s.teamId);
+        return {
+          valid: false,
+          reason: `选手 ${commonPlayers.map((p) => p.name).join(", ")} 比赛间隔仅${afterGap}分钟(本场 ${newStart.format("HH:mm")}-${newEnd.format("HH:mm")} 结束, 下一场 ${schStart.format("HH:mm")} 开始), 不足${restInterval}分钟休息间隔`,
+          type: "PLAYER_REST",
+        };
+      }
+    }
+  }
+
+  return { valid: true };
+}
+
+async function checkPlayerRestWithTx(
+  tx,
+  session,
+  startTime,
+  endTime,
+  excludeScheduleId = null,
+) {
+  if (!session || !session.teamId) return { valid: true };
+
+  const playerIds = await getTeamPlayerIdsWithTx(tx, session.teamId);
+  if (playerIds.length === 0) return { valid: true };
+
+  const category = await tx.eventCategory.findUnique({
+    where: { id: session.categoryId },
+  });
+  const restInterval = category?.restInterval || REST_INTERVAL_DEFAULT;
+  if (restInterval === 0) return { valid: true };
+
+  const allSessions = await tx.session.findMany({
+    where: {
+      team: {
+        members: { some: { playerId: { in: playerIds } } },
+      },
+      id: { not: session.id },
+    },
+    include: { schedules: true },
+  });
+
+  const newStart = dayjs(startTime);
+  const newEnd = dayjs(endTime);
+
+  for (const s of allSessions) {
+    for (const sch of s.schedules) {
+      if (excludeScheduleId && sch.id === excludeScheduleId) continue;
+
+      const schStart = dayjs(sch.startTime);
+      const schEnd = dayjs(sch.endTime);
+
+      const hasOverlap = newStart.isBefore(schEnd) && newEnd.isAfter(schStart);
+      if (hasOverlap) {
+        return {
+          valid: false,
+          reason: `与其他场次时间存在交叉(本场: ${newStart.format("HH:mm")}-${newEnd.format("HH:mm")}, 已有场次: ${schStart.format("HH:mm")}-${schEnd.format("HH:mm")})`,
+          type: "PLAYER_REST",
+        };
+      }
+
+      const beforeGap = newStart.diff(schEnd, "minute");
+      if (
+        (newStart.isAfter(schEnd) || newStart.isSame(schEnd)) &&
+        beforeGap < restInterval
+      ) {
+        return {
+          valid: false,
+          reason: `休息间隔仅${beforeGap}分钟(上一场 ${schStart.format("HH:mm")}-${schEnd.format("HH:mm")} 结束, 本场 ${newStart.format("HH:mm")} 开始)`,
+          type: "PLAYER_REST",
+        };
+      }
+
+      const afterGap = schStart.diff(newEnd, "minute");
+      if (
+        (newEnd.isBefore(schStart) || newEnd.isSame(schStart)) &&
+        afterGap < restInterval
+      ) {
+        return {
+          valid: false,
+          reason: `休息间隔仅${afterGap}分钟(本场 ${newStart.format("HH:mm")}-${newEnd.format("HH:mm")} 结束, 下一场 ${schStart.format("HH:mm")} 开始)`,
+          type: "PLAYER_REST",
+        };
       }
     }
   }
@@ -143,6 +343,7 @@ async function checkPlayerRest(
 }
 
 async function getCommonPlayers(teamId1, teamId2) {
+  if (!teamId1 || !teamId2) return [];
   const members1 = await prisma.teamPlayer.findMany({
     where: { teamId: teamId1 },
     include: { player: true },
@@ -160,7 +361,6 @@ async function checkTimeSlotFit(
   startTime,
   endTime,
   excludeScheduleId = null,
-  tx = null,
 ) {
   const slotDate = formatDate(timeSlot.date);
   const startDate = formatDate(startTime);
@@ -181,102 +381,421 @@ async function checkTimeSlotFit(
   if (sessionStartMin < slotStartMin || sessionEndMin > slotEndMin) {
     return {
       valid: false,
-      reason: `场次时间(${minutesToTime(sessionStartMin)}-${minutesToTime(sessionEndMin)})超出时段范围(${timeSlot.startTime}-${timeSlot.endTime})`,
+      reason: `场次时间超出时段边界(场次: ${minutesToTime(sessionStartMin)}-${minutesToTime(sessionEndMin)}, 时段: ${timeSlot.startTime}-${timeSlot.endTime})`,
       type: "TIME_SLOT_OVERFLOW",
     };
   }
 
-  const db = tx || prisma;
-
-  const venue = await db.venue.findUnique({
+  const venue = await prisma.venue.findUnique({
     where: { id: timeSlot.venueId },
   });
-  const maxConcurrent = venue?.maxConcurrentGroups || 1;
+  if (!venue) return { valid: false, reason: "场地不存在" };
+  const maxConcurrent = venue.maxConcurrentGroups;
 
-  const existingSchedules = await db.schedule.findMany({
+  const existingInSlot = await prisma.schedule.findMany({
     where: {
       venueId: timeSlot.venueId,
       timeSlotId: timeSlot.id,
       id: excludeScheduleId ? { not: excludeScheduleId } : undefined,
     },
-    orderBy: { startTime: "asc" },
+    select: { startTime: true, endTime: true, id: true },
   });
 
-  const existingIntervals = existingSchedules.map((sch) => {
-    const schStartMin = timeToMinutes(
-      formatDateTime(sch.startTime).split(" ")[1],
-    );
-    const schEndMin = timeToMinutes(formatDateTime(sch.endTime).split(" ")[1]);
-    return { start: schStartMin, end: schEndMin, id: sch.id };
-  });
-
-  const tracks = [];
-  for (let i = 0; i < maxConcurrent; i++) tracks.push([]);
-
-  for (const interval of existingIntervals) {
-    let placed = false;
-    for (const track of tracks) {
-      const overlaps = track.some(
-        (t) => interval.start < t.end && interval.end > t.start,
-      );
-      if (!overlaps) {
-        track.push(interval);
-        placed = true;
-        break;
-      }
-    }
-    if (!placed) {
-      return {
-        valid: false,
-        reason: `时段内已有场次超出场地最大并发数(${maxConcurrent})`,
-        type: "TIME_SLOT_OVERFLOW",
-      };
-    }
+  const slotDuration = slotEndMin - slotStartMin;
+  const totalCapacity = slotDuration * maxConcurrent;
+  let usedMinutes = 0;
+  for (const sch of existingInSlot) {
+    usedMinutes += minutesBetween(sch.startTime, sch.endTime);
   }
+  const remainingCapacity = totalCapacity - usedMinutes;
 
-  let canFit = false;
-  let remainingMinutes = 0;
-  for (const track of tracks) {
-    const overlaps = track.some(
-      (t) => sessionStartMin < t.end && sessionEndMin > t.start,
-    );
-    if (overlaps) continue;
-
-    const points = [
-      slotStartMin,
-      ...track.flatMap((t) => [t.start, t.end]),
-      slotEndMin,
-    ].sort((a, b) => a - b);
-    let maxGap = 0;
-    for (let i = 0; i < points.length - 1; i += 2) {
-      const gap = points[i + 1] - points[i];
-      if (gap > maxGap) maxGap = gap;
-    }
-    const trackUsed = track.reduce((sum, t) => sum + (t.end - t.start), 0);
-    const trackRemaining = slotEndMin - slotStartMin - trackUsed;
-    if (trackRemaining > remainingMinutes) remainingMinutes = trackRemaining;
-
-    if (sessionDuration <= maxGap) {
-      canFit = true;
-      break;
-    }
-  }
-
-  if (!canFit) {
-    const totalSlotMinutes = (slotEndMin - slotStartMin) * maxConcurrent;
-    const usedMinutes = existingIntervals.reduce(
-      (sum, t) => sum + (t.end - t.start),
-      0,
-    );
-    const totalRemaining = totalSlotMinutes - usedMinutes;
+  if (sessionDuration > remainingCapacity) {
     return {
       valid: false,
-      reason: `场次时长(${sessionDuration}分钟)超出时段剩余容量(${totalRemaining}分钟)，或与已有场次时间重叠`,
+      reason: `时段余量不足(剩余${remainingCapacity}分钟, 场次需要${sessionDuration}分钟, 时段总容量${totalCapacity}分钟/${maxConcurrent}条赛道)`,
       type: "TIME_SLOT_OVERFLOW",
     };
   }
 
+  if (existingInSlot.length >= maxConcurrent) {
+    const allOverlap = existingInSlot.every((sch) => {
+      const sMin = timeToMinutes(formatDateTime(sch.startTime).split(" ")[1]);
+      const eMin = timeToMinutes(formatDateTime(sch.endTime).split(" ")[1]);
+      return sessionStartMin < eMin && sessionEndMin > sMin;
+    });
+    if (allOverlap) {
+      return {
+        valid: false,
+        reason: `该时段已同时安排${existingInSlot.length}个场次, 已达最大并发数${maxConcurrent}`,
+        type: "VENUE_CONFLICT",
+      };
+    }
+  }
+
   return { valid: true };
+}
+
+async function checkTimeSlotFitWithTx(
+  tx,
+  timeSlot,
+  startTime,
+  endTime,
+  excludeScheduleId = null,
+) {
+  const slotDate = formatDate(timeSlot.date);
+  const startDate = formatDate(startTime);
+  const endDate = formatDate(endTime);
+
+  if (slotDate !== startDate || slotDate !== endDate) {
+    return { valid: false, reason: "场次时间与时段日期不匹配" };
+  }
+
+  const sessionStartMin = timeToMinutes(
+    formatDateTime(startTime).split(" ")[1],
+  );
+  const sessionEndMin = timeToMinutes(formatDateTime(endTime).split(" ")[1]);
+  const slotStartMin = timeToMinutes(timeSlot.startTime);
+  const slotEndMin = timeToMinutes(timeSlot.endTime);
+  const sessionDuration = sessionEndMin - sessionStartMin;
+
+  if (sessionStartMin < slotStartMin || sessionEndMin > slotEndMin) {
+    return {
+      valid: false,
+      reason: `场次时间超出时段边界(场次: ${minutesToTime(sessionStartMin)}-${minutesToTime(sessionEndMin)}, 时段: ${timeSlot.startTime}-${timeSlot.endTime})`,
+      type: "TIME_SLOT_OVERFLOW",
+    };
+  }
+
+  const venue = await tx.venue.findUnique({ where: { id: timeSlot.venueId } });
+  if (!venue) return { valid: false, reason: "场地不存在" };
+  const maxConcurrent = venue.maxConcurrentGroups;
+
+  const existingInSlot = await tx.schedule.findMany({
+    where: {
+      venueId: timeSlot.venueId,
+      timeSlotId: timeSlot.id,
+      id: excludeScheduleId ? { not: excludeScheduleId } : undefined,
+    },
+    select: { startTime: true, endTime: true, id: true },
+  });
+
+  const slotDuration = slotEndMin - slotStartMin;
+  const totalCapacity = slotDuration * maxConcurrent;
+  let usedMinutes = 0;
+  for (const sch of existingInSlot) {
+    usedMinutes += minutesBetween(sch.startTime, sch.endTime);
+  }
+  const remainingCapacity = totalCapacity - usedMinutes;
+
+  if (sessionDuration > remainingCapacity) {
+    return {
+      valid: false,
+      reason: `时段余量不足(剩余${remainingCapacity}分钟, 场次需要${sessionDuration}分钟, 时段总容量${totalCapacity}分钟/${maxConcurrent}条赛道)`,
+      type: "TIME_SLOT_OVERFLOW",
+    };
+  }
+
+  if (existingInSlot.length >= maxConcurrent) {
+    const allOverlap = existingInSlot.every((sch) => {
+      const sMin = timeToMinutes(formatDateTime(sch.startTime).split(" ")[1]);
+      const eMin = timeToMinutes(formatDateTime(sch.endTime).split(" ")[1]);
+      return sessionStartMin < eMin && sessionEndMin > sMin;
+    });
+    if (allOverlap) {
+      return {
+        valid: false,
+        reason: `该时段已同时安排${existingInSlot.length}个场次, 已达最大并发数${maxConcurrent}`,
+        type: "VENUE_CONFLICT",
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
+async function findNextAvailableSlotForSchedule(
+  tx,
+  schedule,
+  excludeOriginal = true,
+) {
+  const session = await tx.session.findUnique({
+    where: { id: schedule.sessionId },
+    include: { category: true, team: true },
+  });
+  const duration = session?.duration || schedule.endTime
+    ? dayjs(schedule.endTime).diff(dayjs(schedule.startTime), "minute")
+    : 10;
+
+  const allTimeSlots = await tx.venueTimeSlot.findMany({
+    include: { venue: true },
+    orderBy: [{ date: "asc" }, { startTime: "asc" }],
+  });
+
+  for (const slot of allTimeSlots) {
+    if (excludeOriginal && slot.id === schedule.timeSlotId) continue;
+
+    const slotStartMin = timeToMinutes(slot.startTime);
+    const slotEndMin = timeToMinutes(slot.endTime);
+    const slotDate = formatDate(slot.date);
+
+    const existingInSlot = await tx.schedule.findMany({
+      where: {
+        venueId: slot.venueId,
+        timeSlotId: slot.id,
+        id: { not: schedule.id },
+      },
+      orderBy: { startTime: "asc" },
+      include: { session: true },
+    });
+
+    const venue = await tx.venue.findUnique({ where: { id: slot.venueId } });
+    const maxConcurrent = venue.maxConcurrentGroups;
+
+    for (
+      let offset = 0;
+      offset <= slotEndMin - slotStartMin - duration;
+      offset += 5
+    ) {
+      const tryStartMin = slotStartMin + offset;
+      const tryEndMin = tryStartMin + duration;
+      if (tryEndMin > slotEndMin) break;
+
+      const startTimeStr = minutesToTime(tryStartMin);
+      const startDT = parseTime(slotDate, startTimeStr).toDate();
+      const endDT = parseTime(slotDate, minutesToTime(tryEndMin)).toDate();
+
+      const slotFit = await checkTimeSlotFitWithTx(
+        tx,
+        slot,
+        startDT,
+        endDT,
+        schedule.id,
+      );
+      if (!slotFit.valid) continue;
+
+      const venueConflict = await checkVenueConflictWithTx(
+        tx,
+        slot.venueId,
+        startDT,
+        endDT,
+        schedule.id,
+      );
+      if (!venueConflict.valid) continue;
+
+      if (session) {
+        const restCheck = await checkPlayerRestWithTx(
+          tx,
+          session,
+          startDT,
+          endDT,
+          schedule.id,
+        );
+        if (!restCheck.valid) continue;
+      }
+
+      return {
+        venueId: slot.venueId,
+        timeSlotId: slot.id,
+        startTime: startDT,
+        endTime: endDT,
+      };
+    }
+  }
+
+  return null;
+}
+
+async function findNextAvailableSlotForScheduleStandalone(
+  schedule,
+  excludeOriginal = true,
+) {
+  const session = await prisma.session.findUnique({
+    where: { id: schedule.sessionId },
+    include: { category: true, team: true },
+  });
+  const duration = session?.duration
+    ? session.duration
+    : schedule.endTime
+      ? dayjs(schedule.endTime).diff(dayjs(schedule.startTime), "minute")
+      : 10;
+
+  const allTimeSlots = await prisma.venueTimeSlot.findMany({
+    include: { venue: true },
+    orderBy: [{ date: "asc" }, { startTime: "asc" }],
+  });
+
+  for (const slot of allTimeSlots) {
+    if (excludeOriginal && slot.id === schedule.timeSlotId) continue;
+
+    const slotStartMin = timeToMinutes(slot.startTime);
+    const slotEndMin = timeToMinutes(slot.endTime);
+    const slotDate = formatDate(slot.date);
+
+    for (
+      let offset = 0;
+      offset <= slotEndMin - slotStartMin - duration;
+      offset += 5
+    ) {
+      const tryStartMin = slotStartMin + offset;
+      const tryEndMin = tryStartMin + duration;
+      if (tryEndMin > slotEndMin) break;
+
+      const startTimeStr = minutesToTime(tryStartMin);
+      const startDT = parseTime(slotDate, startTimeStr).toDate();
+      const endDT = parseTime(slotDate, minutesToTime(tryEndMin)).toDate();
+
+      const slotFit = await checkTimeSlotFit(slot, startDT, endDT, schedule.id);
+      if (!slotFit.valid) continue;
+
+      const venueConflict = await checkVenueConflictSimple(
+        slot.venueId,
+        startDT,
+        endDT,
+        schedule.id,
+      );
+      if (!venueConflict.valid) continue;
+
+      if (session) {
+        const restCheck = await checkPlayerRest(session, startDT, endDT, schedule.id);
+        if (!restCheck.valid) continue;
+      }
+
+      return {
+        venueId: slot.venueId,
+        timeSlotId: slot.id,
+        startTime: startDT,
+        endTime: endDT,
+      };
+    }
+  }
+
+  return null;
+}
+
+async function checkVenueConflictSimple(
+  venueId,
+  startTime,
+  endTime,
+  excludeScheduleId = null,
+) {
+  const venue = await prisma.venue.findUnique({ where: { id: venueId } });
+  if (!venue) return { valid: false, reason: "场地不存在" };
+
+  const maxConcurrent = venue.maxConcurrentGroups;
+  const overlapping = await findOverlappingSchedules(
+    prisma,
+    venueId,
+    startTime,
+    endTime,
+    excludeScheduleId,
+  );
+
+  if (overlapping.length >= maxConcurrent) {
+    return { valid: false };
+  }
+
+  return { valid: true };
+}
+
+async function preemptAndRescheduleWithPlan(
+  tx,
+  preemptorSchedule,
+  preemptionPlans,
+  preemptorSession,
+) {
+  const rescheduledSessions = [];
+  const pendingLogs = [];
+  const pendingConflictLogs = [];
+
+  for (const plan of preemptionPlans) {
+    const target = plan.schedule;
+    const targetSession = plan.session;
+    const newSlot = plan.newSlot;
+
+    const oldStartTime = target.startTime;
+    const oldEndTime = target.endTime;
+
+    let finalNewStartTime = null;
+    let finalNewEndTime = null;
+    let finalNewVenueId = null;
+    let rescheduled = false;
+
+    if (newSlot) {
+      await tx.schedule.update({
+        where: { id: target.id },
+        data: {
+          venueId: newSlot.venueId,
+          timeSlotId: newSlot.timeSlotId,
+          startTime: newSlot.startTime,
+          endTime: newSlot.endTime,
+          preempted: true,
+          preemptedByScheduleId: preemptorSchedule?.id,
+          preemptedCount: { increment: 1 },
+        },
+      });
+
+      finalNewStartTime = newSlot.startTime;
+      finalNewEndTime = newSlot.endTime;
+      finalNewVenueId = newSlot.venueId;
+      rescheduled = true;
+      rescheduledSessions.push({
+        scheduleId: target.id,
+        sessionId: target.sessionId,
+        sessionName: targetSession?.name,
+        oldVenueId: target.venueId,
+        newVenueId: newSlot.venueId,
+        oldStartTime,
+        oldEndTime,
+        newStartTime: newSlot.startTime,
+        newEndTime: newSlot.endTime,
+      });
+    } else {
+      await tx.schedule.update({
+        where: { id: target.id },
+        data: {
+          preempted: true,
+          preemptedByScheduleId: preemptorSchedule?.id,
+          preemptedCount: { increment: 1 },
+        },
+      });
+
+      await tx.session.update({
+        where: { id: target.sessionId },
+        data: { status: "PENDING" },
+      });
+
+      await tx.schedule.delete({ where: { id: target.id } });
+
+      pendingConflictLogs.push({
+        type: "PREEMPTION_NO_SLOT",
+        message: `场次 ${targetSession?.name || target.id} 被 ${preemptorSession?.name || "高优先级事件"} 抢占后无法找到新时段，已退回待排状态`,
+        sessionId: target.sessionId,
+        scheduleId: target.id,
+        cause: "PREEMPTION",
+      });
+    }
+
+    pendingLogs.push({
+      preemptorScheduleId: preemptorSchedule?.id || 0,
+      preemptedScheduleId: target.id,
+      preemptorEventType: preemptorSession?.eventType || "COMPETITION",
+      preemptedEventType: target.eventType || targetSession?.eventType || "COMPETITION",
+      preemptorPriority: preemptorSession?.priority || 2,
+      preemptedPriority: target.priority || targetSession?.priority || 2,
+      venueId: target.venueId,
+      oldStartTime,
+      oldEndTime,
+      newStartTime: finalNewStartTime,
+      newEndTime: finalNewEndTime,
+      newVenueId: finalNewVenueId,
+      rescheduled,
+      note: rescheduled
+        ? `已顺延至 ${finalNewVenueId !== target.venueId ? "新场地" : "同场地"} 下一时段`
+        : "未找到可用时段，退回待排",
+    });
+  }
+
+  return { rescheduledSessions, pendingLogs, pendingConflictLogs };
 }
 
 async function scheduleSession(sessionId, venueId, timeSlotId, startTime) {
@@ -317,50 +836,132 @@ async function scheduleSession(sessionId, venueId, timeSlotId, startTime) {
     venueId,
     startDT.toDate(),
     endDT.toDate(),
+    null,
+    session.eventType,
   );
-  if (!venueConflict.valid) {
+
+  let createdSchedule = null;
+  let preemptionResult = { preempted: [], rescheduled: [] };
+
+  if (!venueConflict.valid && venueConflict.preemptable) {
+    const sortedLowerPriority = (venueConflict.lowerPrioritySchedules || []).sort(
+      (a, b) => (b.priority || 0) - (a.priority || 0),
+    );
+
+    const toPreempt = sortedLowerPriority.slice(0, 1);
+
+    const preemptionPlans = [];
+    for (const target of toPreempt) {
+      const targetSession = await prisma.session.findUnique({
+        where: { id: target.sessionId },
+        include: { category: true, team: true },
+      });
+      const newSlot = await findNextAvailableSlotForScheduleStandalone(target, false);
+      preemptionPlans.push({
+        schedule: target,
+        session: targetSession,
+        newSlot,
+      });
+    }
+
+    const txResult = await prisma.$transaction(async (tx) => {
+      const { rescheduledSessions, pendingLogs, pendingConflictLogs } = await preemptAndRescheduleWithPlan(
+        tx,
+        null,
+        preemptionPlans,
+        session,
+      );
+
+      const schedule = await tx.schedule.create({
+        data: {
+          sessionId,
+          venueId,
+          timeSlotId,
+          startTime: startDT.toDate(),
+          endTime: endDT.toDate(),
+          eventType: session.eventType,
+          priority: session.priority,
+        },
+        include: {
+          session: { include: { category: true, team: true } },
+          venue: true,
+          timeSlot: true,
+        },
+      });
+
+      await tx.session.update({
+        where: { id: sessionId },
+        data: { status: "SCHEDULED" },
+      });
+
+      return { schedule, rescheduledSessions, preempted: toPreempt, pendingLogs, pendingConflictLogs };
+    }, { timeout: 30000 });
+
+    for (const log of txResult.pendingLogs) {
+      try { await logPreemption(log); } catch (e) {}
+    }
+    for (const clog of txResult.pendingConflictLogs) {
+      try { await logConflict(clog.type, clog.message, clog.sessionId, clog.scheduleId, clog.cause); } catch (e) {}
+    }
+
+    createdSchedule = txResult.schedule;
+    preemptionResult = {
+      preempted: txResult.preempted.map((p) => ({
+        scheduleId: p.id,
+        sessionName: p.session?.name,
+        eventType: p.eventType,
+      })),
+      rescheduled: txResult.rescheduledSessions,
+    };
+  } else if (!venueConflict.valid) {
     await logConflict(venueConflict.type, venueConflict.reason, sessionId);
     throw new Error(venueConflict.reason);
+  } else {
+    const restCheck = await checkPlayerRest(
+      session,
+      startDT.toDate(),
+      endDT.toDate(),
+    );
+    if (!restCheck.valid) {
+      await logConflict(restCheck.type, restCheck.reason, sessionId);
+      throw new Error(restCheck.reason);
+    }
+
+    createdSchedule = await prisma.schedule.create({
+      data: {
+        sessionId,
+        venueId,
+        timeSlotId,
+        startTime: startDT.toDate(),
+        endTime: endDT.toDate(),
+        eventType: session.eventType,
+        priority: session.priority,
+      },
+      include: {
+        session: { include: { category: true, team: true } },
+        venue: true,
+        timeSlot: true,
+      },
+    });
+
+    await prisma.session.update({
+      where: { id: sessionId },
+      data: { status: "SCHEDULED" },
+    });
   }
-
-  const restCheck = await checkPlayerRest(
-    session,
-    startDT.toDate(),
-    endDT.toDate(),
-  );
-  if (!restCheck.valid) {
-    await logConflict(restCheck.type, restCheck.reason, sessionId);
-    throw new Error(restCheck.reason);
-  }
-
-  const schedule = await prisma.schedule.create({
-    data: {
-      sessionId,
-      venueId,
-      timeSlotId,
-      startTime: startDT.toDate(),
-      endTime: endDT.toDate(),
-    },
-    include: {
-      session: { include: { category: true, team: true } },
-      venue: true,
-      timeSlot: true,
-    },
-  });
-
-  await prisma.session.update({
-    where: { id: sessionId },
-    data: { status: "SCHEDULED" },
-  });
 
   await checkVenueOverloadAlert(venueId, formatDate(timeSlot.date));
 
-  return schedule;
+  return {
+    schedule: createdSchedule,
+    preemption: preemptionResult,
+  };
 }
 
 async function autoScheduleSession(sessionId) {
   const session = await prisma.session.findUnique({
     where: { id: sessionId },
+    include: { category: true, team: true },
   });
   if (!session) throw new Error("场次不存在");
 
@@ -380,84 +981,47 @@ async function autoScheduleSession(sessionId) {
     const slotStartMin = timeToMinutes(slot.startTime);
     const slotEndMin = timeToMinutes(slot.endTime);
     const slotDate = formatDate(slot.date);
-    const maxConcurrent = slot.venue.maxConcurrentGroups;
 
-    const existingInSlot = await prisma.schedule.findMany({
-      where: {
-        venueId: slot.venueId,
-        timeSlotId: slot.id,
-      },
-      orderBy: { startTime: "asc" },
-    });
+    for (
+      let offset = 0;
+      offset <= slotEndMin - slotStartMin - session.duration;
+      offset += 5
+    ) {
+      const tryStartMin = slotStartMin + offset;
+      const tryEndMin = tryStartMin + session.duration;
+      if (tryEndMin > slotEndMin) break;
 
-    const existingIntervals = existingInSlot.map((sch) => {
-      const schStartMin = timeToMinutes(
-        formatDateTime(sch.startTime).split(" ")[1],
+      const startTimeStr = minutesToTime(tryStartMin);
+      const startDT = parseTime(slotDate, startTimeStr).toDate();
+      const endDT = parseTime(slotDate, minutesToTime(tryEndMin)).toDate();
+
+      const slotFit = await checkTimeSlotFit(slot, startDT, endDT);
+      if (!slotFit.valid) continue;
+
+      const venueConflict = await checkVenueConflict(
+        slot.venueId,
+        startDT,
+        endDT,
+        null,
+        session.eventType,
       );
-      const schEndMin = timeToMinutes(
-        formatDateTime(sch.endTime).split(" ")[1],
-      );
-      return { start: schStartMin, end: schEndMin };
-    });
 
-    const tracks = [];
-    for (let i = 0; i < maxConcurrent; i++) tracks.push([]);
+      if (!venueConflict.valid && !venueConflict.preemptable) continue;
 
-    for (const interval of existingIntervals) {
-      for (const track of tracks) {
-        const overlaps = track.some(
-          (t) => interval.start < t.end && interval.end > t.start,
-        );
-        if (!overlaps) {
-          track.push(interval);
-          break;
-        }
-      }
-    }
-
-    for (const track of tracks) {
-      track.sort((a, b) => a.start - b.start);
-      const candidatePoints = [slotStartMin];
-
-      for (const iv of track) {
-        candidatePoints.push(iv.end);
+      const restCheck = await checkPlayerRest(session, startDT, endDT);
+      if (!restCheck.valid) {
+        if (!venueConflict.preemptable) continue;
       }
 
-      for (const startMin of candidatePoints) {
-        const tryStartMin = Math.ceil(startMin / 5) * 5;
-        const tryEndMin = tryStartMin + session.duration;
-
-        if (tryEndMin > slotEndMin) break;
-        if (tryStartMin < slotStartMin) continue;
-
-        const overlaps = track.some(
-          (t) => tryStartMin < t.end && tryEndMin > t.start,
-        );
-        if (overlaps) continue;
-
-        const startTimeStr = minutesToTime(tryStartMin);
-        const startDT = parseTime(slotDate, startTimeStr).toDate();
-        const endDT = parseTime(slotDate, minutesToTime(tryEndMin)).toDate();
-
-        const slotFit = await checkTimeSlotFit(slot, startDT, endDT);
-        if (!slotFit.valid) continue;
-
-        const venueConflict = await checkVenueConflict(
-          slot.venueId,
-          startDT,
-          endDT,
-        );
-        if (!venueConflict.valid) continue;
-
-        const restCheck = await checkPlayerRest(session, startDT, endDT);
-        if (!restCheck.valid) continue;
-
+      try {
         return await scheduleSession(
           sessionId,
           slot.venueId,
           slot.id,
           startDT.toISOString(),
         );
+      } catch (err) {
+        continue;
       }
     }
   }
@@ -504,12 +1068,12 @@ async function updateSessionDuration(sessionId, newDuration) {
       const timeSlot = await tx.venueTimeSlot.findUnique({
         where: { id: sch.timeSlotId },
       });
-      const slotFit = await checkTimeSlotFit(
+      const slotFit = await checkTimeSlotFitWithTx(
+        tx,
         timeSlot,
         sch.startTime,
         newEnd.toDate(),
         sch.id,
-        tx,
       );
       if (!slotFit.valid) {
         throw new Error(
@@ -517,7 +1081,8 @@ async function updateSessionDuration(sessionId, newDuration) {
         );
       }
 
-      const venueConflict = await checkVenueConflict(
+      const venueConflict = await checkVenueConflictWithTx(
+        tx,
         sch.venueId,
         sch.startTime,
         newEnd.toDate(),
@@ -589,62 +1154,34 @@ async function rescheduleAfter(changedSchedules, tx) {
     for (const slot of timeSlots) {
       const allInSlot = await tx.schedule.findMany({
         where: { venueId: venueIdNum, timeSlotId: slot.id },
-        orderBy: { startTime: "asc" },
+        orderBy: [{ priority: "asc" }, { startTime: "asc" }],
         include: { session: true },
       });
 
       const venue = await tx.venue.findUnique({ where: { id: venueIdNum } });
       const maxConcurrent = venue.maxConcurrentGroups;
 
-      const tracks = [];
-      for (let i = 0; i < maxConcurrent; i++) tracks.push([]);
-
-      for (const sch of allInSlot) {
-        const schStart = dayjs(sch.startTime);
-        const schEnd = dayjs(sch.endTime);
-        let placed = false;
-        for (const track of tracks) {
-          const overlaps = track.some((t) => {
-            const tStart = dayjs(t.startTime);
-            const tEnd = dayjs(t.endTime);
-            return schStart.isBefore(tEnd) && schEnd.isAfter(tStart);
-          });
-          if (!overlaps) {
-            track.push(sch);
-            placed = true;
-            break;
-          }
-        }
-        if (!placed) {
-          tracks[0].push(sch);
-        }
-      }
-
-      for (const trackSchedules of tracks) {
-        trackSchedules.sort(
-          (a, b) => dayjs(a.startTime).valueOf() - dayjs(b.startTime).valueOf(),
+      for (let track = 0; track < maxConcurrent; track++) {
+        const trackSchedules = allInSlot.filter(
+          (_, i) => i % maxConcurrent === track,
         );
 
-        let cursorEnd = dayjs(
-          slot.date.toISOString().split("T")[0] + "T" + slot.startTime,
-        );
+        let cursorEnd = dayjs(slot.date + "T" + slot.startTime);
 
         for (const sch of trackSchedules) {
           const schStart = dayjs(sch.startTime);
-          const schEnd = dayjs(sch.endTime);
-
           if (schStart.isBefore(cursorEnd)) {
             const newStart = cursorEnd.toDate();
             const newEnd = cursorEnd
               .add(sch.session.duration, "minute")
               .toDate();
 
-            const slotFit = await checkTimeSlotFit(
+            const slotFit = await checkTimeSlotFitWithTx(
+              tx,
               slot,
               newStart,
               newEnd,
               sch.id,
-              tx,
             );
             if (!slotFit.valid) {
               await logAlert(
@@ -653,6 +1190,8 @@ async function rescheduleAfter(changedSchedules, tx) {
                 `顺延重排时场次 ${sch.session.name} 超出时段余量`,
                 venueIdNum,
                 dayjs(dateStr).toDate(),
+                sch.id,
+                "PREEMPTION",
               );
               cursorEnd = dayjs(newEnd);
               continue;
@@ -672,6 +1211,8 @@ async function rescheduleAfter(changedSchedules, tx) {
                 `顺延重排时场次 ${sch.session.name} 休息间隔不足: ${restCheck.reason}`,
                 venueIdNum,
                 dayjs(dateStr).toDate(),
+                sch.id,
+                "PREEMPTION",
               );
             }
 
@@ -681,89 +1222,12 @@ async function rescheduleAfter(changedSchedules, tx) {
             });
             cursorEnd = dayjs(newEnd);
           } else {
-            cursorEnd = schEnd;
+            cursorEnd = dayjs(sch.endTime);
           }
         }
       }
     }
   }
-}
-
-async function checkPlayerRestWithTx(
-  tx,
-  session,
-  startTime,
-  endTime,
-  excludeScheduleId = null,
-) {
-  const playerIds = await getTeamPlayerIdsWithTx(tx, session.teamId);
-  if (playerIds.length === 0) return { valid: true };
-
-  const category = await tx.eventCategory.findUnique({
-    where: { id: session.categoryId },
-  });
-  const restInterval = category?.restInterval || REST_INTERVAL_DEFAULT;
-
-  const allSessions = await tx.session.findMany({
-    where: {
-      team: {
-        members: { some: { playerId: { in: playerIds } } },
-      },
-      id: { not: session.id },
-    },
-    include: { schedules: true },
-  });
-
-  for (const s of allSessions) {
-    for (const sch of s.schedules) {
-      if (excludeScheduleId && sch.id === excludeScheduleId) continue;
-
-      const schStart = dayjs(sch.startTime);
-      const schEnd = dayjs(sch.endTime);
-      const newStart = dayjs(startTime);
-      const newEnd = dayjs(endTime);
-
-      if (newStart.isBefore(schEnd) && newEnd.isAfter(schStart)) {
-        return {
-          valid: false,
-          reason: `与其他场次时间重叠(${formatDateTime(sch.startTime)}-${formatDateTime(sch.endTime)})`,
-          type: "PLAYER_REST",
-        };
-      }
-
-      if (!newStart.isBefore(schEnd)) {
-        const actualBeforeGap = Math.abs(newStart.diff(schEnd, "minute"));
-        if (actualBeforeGap < restInterval) {
-          return {
-            valid: false,
-            reason: `休息间隔仅${actualBeforeGap}分钟(前一场${formatDateTime(sch.startTime)}-${formatDateTime(sch.endTime)}结束)，不足${restInterval}分钟`,
-            type: "PLAYER_REST",
-          };
-        }
-      }
-
-      if (!newEnd.isAfter(schStart)) {
-        const actualAfterGap = Math.abs(schStart.diff(newEnd, "minute"));
-        if (actualAfterGap < restInterval) {
-          return {
-            valid: false,
-            reason: `休息间隔仅${actualAfterGap}分钟(后一场${formatDateTime(sch.startTime)}-${formatDateTime(sch.endTime)}开始)，不足${restInterval}分钟`,
-            type: "PLAYER_REST",
-          };
-        }
-      }
-    }
-  }
-
-  return { valid: true };
-}
-
-async function getTeamPlayerIdsWithTx(tx, teamId) {
-  const members = await tx.teamPlayer.findMany({
-    where: { teamId },
-    select: { playerId: true },
-  });
-  return members.map((m) => m.playerId);
 }
 
 async function checkVenueOverloadAlert(venueId, dateStr) {
@@ -819,10 +1283,17 @@ module.exports = {
   updateSessionDuration,
   cancelSession,
   checkVenueConflict,
+  checkVenueConflictWithTx,
   checkPlayerRest,
+  checkPlayerRestWithTx,
   checkTimeSlotFit,
+  checkTimeSlotFitWithTx,
   logConflict,
   logAlert,
+  logPreemption,
   checkVenueOverloadAlert,
   rescheduleAfter,
+  getEventTypePriority,
+  EVENT_TYPE_PRIORITY,
+  EVENT_TYPE_LABEL,
 };

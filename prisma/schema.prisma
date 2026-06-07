@@ -43,6 +43,8 @@ model EventCategory {
   id              Int      @id @default(autoincrement())
   name            String
   type            String
+  eventType       String   @default("COMPETITION")
+  priority        Int      @default(2)
   defaultDuration Int      @default(10)
   restInterval    Int      @default(20)
   createdAt       DateTime @default(now())
@@ -74,8 +76,10 @@ model Session {
   name       String
   categoryId Int
   category   EventCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
-  teamId     Int
-  team       Team       @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  teamId     Int?
+  team       Team?      @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  eventType  String     @default("COMPETITION")
+  priority   Int        @default(2)
   duration   Int
   status     String     @default("PENDING")
   createdAt  DateTime   @default(now())
@@ -84,36 +88,70 @@ model Session {
 }
 
 model Schedule {
-  id          Int           @id @default(autoincrement())
-  sessionId   Int
-  session     Session       @relation(fields: [sessionId], references: [id], onDelete: Cascade)
-  venueId     Int
-  venue       Venue         @relation(fields: [venueId], references: [id], onDelete: Cascade)
-  timeSlotId  Int
-  timeSlot    VenueTimeSlot @relation(fields: [timeSlotId], references: [id], onDelete: Cascade)
-  startTime   DateTime
-  endTime     DateTime
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
+  id                    Int           @id @default(autoincrement())
+  sessionId             Int
+  session               Session       @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  venueId               Int
+  venue                 Venue         @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  timeSlotId            Int
+  timeSlot              VenueTimeSlot @relation(fields: [timeSlotId], references: [id], onDelete: Cascade)
+  startTime             DateTime
+  endTime               DateTime
+  eventType             String        @default("COMPETITION")
+  priority              Int           @default(2)
+  preempted             Boolean       @default(false)
+  preemptedByScheduleId Int?
+  preemptedCount        Int           @default(0)
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
 
   @@index([venueId, startTime])
   @@index([sessionId])
+  @@index([eventType])
+  @@index([priority])
 }
 
 model ConflictLog {
   id        Int      @id @default(autoincrement())
   type      String
+  cause     String   @default("NORMAL")
   message   String
   sessionId Int?
+  scheduleId Int?
   createdAt DateTime @default(now())
 }
 
 model AlertLog {
   id        Int      @id @default(autoincrement())
   type      String
+  cause     String   @default("NORMAL")
   level     String
   message   String
   venueId   Int?
   date      DateTime?
+  scheduleId Int?
   createdAt DateTime @default(now())
+}
+
+model PreemptionLog {
+  id                  Int      @id @default(autoincrement())
+  preemptorScheduleId Int
+  preemptedScheduleId Int
+  preemptorEventType  String
+  preemptedEventType  String
+  preemptorPriority   Int
+  preemptedPriority   Int
+  venueId             Int
+  oldStartTime        DateTime
+  oldEndTime          DateTime
+  newStartTime        DateTime?
+  newEndTime          DateTime?
+  newVenueId          Int?
+  rescheduled         Boolean  @default(false)
+  note                String?
+  createdAt           DateTime @default(now())
+
+  @@index([venueId])
+  @@index([preemptorScheduleId])
+  @@index([preemptedScheduleId])
 }

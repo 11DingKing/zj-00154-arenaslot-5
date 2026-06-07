@@ -12,6 +12,7 @@ async function seed() {
 
   await prisma.conflictLog.deleteMany();
   await prisma.alertLog.deleteMany();
+  await prisma.preemptionLog.deleteMany();
   await prisma.schedule.deleteMany();
   await prisma.session.deleteMany();
   await prisma.teamPlayer.deleteMany();
@@ -28,26 +29,50 @@ async function seed() {
       {
         name: "规定套路男子组",
         type: "REGULAR_MALE",
+        eventType: "COMPETITION",
+        priority: 2,
         defaultDuration: 8,
         restInterval: 20,
       },
       {
         name: "规定套路女子组",
         type: "REGULAR_FEMALE",
+        eventType: "COMPETITION",
+        priority: 2,
         defaultDuration: 8,
         restInterval: 20,
       },
       {
         name: "自编套路集体",
         type: "SELF_COLLECTIVE",
+        eventType: "COMPETITION",
+        priority: 2,
         defaultDuration: 12,
         restInterval: 30,
       },
       {
         name: "自编套路双人",
         type: "SELF_PAIR",
+        eventType: "COMPETITION",
+        priority: 2,
         defaultDuration: 10,
         restInterval: 25,
+      },
+      {
+        name: "颁奖仪式",
+        type: "AWARD_CEREMONY",
+        eventType: "AWARD",
+        priority: 1,
+        defaultDuration: 20,
+        restInterval: 0,
+      },
+      {
+        name: "热身彩排",
+        type: "WARMUP_REHEARSAL",
+        eventType: "WARMUP",
+        priority: 3,
+        defaultDuration: 15,
+        restInterval: 0,
       },
     ],
   });
@@ -119,6 +144,8 @@ async function seed() {
   const catFemale = categories.find((c) => c.type === "REGULAR_FEMALE");
   const catCollective = categories.find((c) => c.type === "SELF_COLLECTIVE");
   const catPair = categories.find((c) => c.type === "SELF_PAIR");
+  const catAward = categories.find((c) => c.eventType === "AWARD");
+  const catWarmup = categories.find((c) => c.eventType === "WARMUP");
 
   const teams = [];
 
@@ -197,26 +224,64 @@ async function seed() {
         name: `${team.name}-${cat.name}`,
         categoryId: team.categoryId,
         teamId: team.id,
+        eventType: cat.eventType,
+        priority: cat.priority,
         duration: cat.defaultDuration,
         status: "PENDING",
       },
     });
     sessions.push(session);
   }
+
+  const awardDays = ["2026-06-10", "2026-06-11", "2026-06-12"];
+  for (const day of awardDays) {
+    const session = await prisma.session.create({
+      data: {
+        name: `${day} 颁奖仪式`,
+        categoryId: catAward.id,
+        teamId: null,
+        eventType: catAward.eventType,
+        priority: catAward.priority,
+        duration: catAward.defaultDuration,
+        status: "PENDING",
+      },
+    });
+    sessions.push(session);
+  }
+
+  for (let i = 0; i < 4; i++) {
+    const session = await prisma.session.create({
+      data: {
+        name: `热身彩排-${i + 1}`,
+        categoryId: catWarmup.id,
+        teamId: null,
+        eventType: catWarmup.eventType,
+        priority: catWarmup.priority,
+        duration: catWarmup.defaultDuration,
+        status: "PENDING",
+      },
+    });
+    sessions.push(session);
+  }
+
   console.log(`创建了 ${sessions.length} 个场次`);
 
-  console.log("开始自动排程...");
+  console.log("开始自动排程(按优先级)...");
+  const sortedSessions = [...sessions].sort(
+    (a, b) => (a.priority || 2) - (b.priority || 2),
+  );
   const scheduled = [];
   const failed = [];
 
-  for (const session of sessions) {
+  for (const session of sortedSessions) {
     try {
-      const sch = await autoScheduleSession(session.id);
-      scheduled.push(sch);
+      const result = await autoScheduleSession(session.id);
+      scheduled.push(result);
     } catch (err) {
       failed.push({
         sessionId: session.id,
         sessionName: session.name,
+        eventType: session.eventType,
         error: err.message,
       });
     }

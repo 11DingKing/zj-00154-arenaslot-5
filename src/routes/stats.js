@@ -1,8 +1,10 @@
 const express = require("express");
 const {
   getVenueUtilization,
+  getEventTypeVenueDistribution,
   getCategoryDistribution,
   getConflictInterceptionStats,
+  getPreemptionStats,
   getTightestPlayerIntervals,
   getAlerts,
   getDashboardStats,
@@ -28,6 +30,15 @@ router.get("/venue-utilization", async (req, res) => {
   }
 });
 
+router.get("/event-type-distribution", async (req, res) => {
+  try {
+    const data = await getEventTypeVenueDistribution();
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.get("/category-distribution", async (req, res) => {
   try {
     const data = await getCategoryDistribution();
@@ -40,6 +51,15 @@ router.get("/category-distribution", async (req, res) => {
 router.get("/conflicts", async (req, res) => {
   try {
     const data = await getConflictInterceptionStats();
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/preemptions", async (req, res) => {
+  try {
+    const data = await getPreemptionStats();
     res.json(data);
   } catch (err) {
     res.status(500).json({ error: err.message });

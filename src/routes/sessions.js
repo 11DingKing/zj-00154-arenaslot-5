@@ -31,17 +31,26 @@ router.get("/", async (req, res) => {
 
 router.post("/", async (req, res) => {
   try {
-    const { name, categoryId, teamId, duration } = req.body;
+    const { name, categoryId, teamId, duration, eventType, priority } =
+      req.body;
 
-    if (!name || !categoryId || !teamId) {
-      return res.status(400).json({ error: "名称、项目类别、参赛组合必填" });
+    if (!name || !categoryId) {
+      return res.status(400).json({ error: "名称、项目类别必填" });
+    }
+
+    const category = await prisma.eventCategory.findUnique({
+      where: { id: parseInt(categoryId) },
+    });
+    if (!category) {
+      return res.status(404).json({ error: "项目类别不存在" });
+    }
+
+    if (category.eventType === "COMPETITION" && !teamId) {
+      return res.status(400).json({ error: "比赛类场次必须指定参赛组合" });
     }
 
     let actualDuration = duration;
     if (!actualDuration) {
-      const category = await prisma.eventCategory.findUnique({
-        where: { id: parseInt(categoryId) },
-      });
       actualDuration = category?.defaultDuration || 10;
     }
 
@@ -49,7 +58,10 @@ router.post("/", async (req, res) => {
       data: {
         name,
         categoryId: parseInt(categoryId),
-        teamId: parseInt(teamId),
+        teamId: teamId ? parseInt(teamId) : null,
+        eventType: eventType || category.eventType || "COMPETITION",
+        priority:
+          priority !== undefined ? parseInt(priority) : category.priority || 2,
         duration: actualDuration,
         status: "PENDING",
       },

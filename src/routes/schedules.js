@@ -59,13 +59,13 @@ router.post("/", async (req, res) => {
         .json({ error: "sessionId、venueId、timeSlotId、startTime 均必填" });
     }
 
-    const schedule = await scheduleSession(
+    const result = await scheduleSession(
       parseInt(sessionId),
       parseInt(venueId),
       parseInt(timeSlotId),
       startTime,
     );
-    res.json(schedule);
+    res.json(result);
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -73,8 +73,8 @@ router.post("/", async (req, res) => {
 
 router.post("/auto/:sessionId", async (req, res) => {
   try {
-    const schedule = await autoScheduleSession(parseInt(req.params.sessionId));
-    res.json(schedule);
+    const result = await autoScheduleSession(parseInt(req.params.sessionId));
+    res.json(result);
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -85,22 +85,28 @@ router.post("/auto-all", async (req, res) => {
     const pending = await prisma.session.findMany({
       where: { status: "PENDING" },
       include: { category: true },
+      orderBy: [{ priority: "asc" }, { createdAt: "asc" }],
     });
 
     const results = { success: [], failed: [] };
 
     for (const session of pending) {
       try {
-        const sch = await autoScheduleSession(session.id);
+        const r = await autoScheduleSession(session.id);
         results.success.push({
           sessionId: session.id,
           sessionName: session.name,
-          schedule: sch,
+          eventType: session.eventType,
+          priority: session.priority,
+          schedule: r.schedule,
+          preemption: r.preemption,
         });
       } catch (err) {
         results.failed.push({
           sessionId: session.id,
           sessionName: session.name,
+          eventType: session.eventType,
+          priority: session.priority,
           error: err.message,
         });
       }
