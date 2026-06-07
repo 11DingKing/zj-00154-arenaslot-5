@@ -136,7 +136,7 @@ router.post("/validate", async (req, res) => {
     const timeSlot = await prisma.venueTimeSlot.findUnique({
       where: { id: parseInt(timeSlotId) },
     });
-    const slotFit = checkTimeSlotFit(
+    const slotFit = await checkTimeSlotFit(
       timeSlot,
       startDT.toDate(),
       endDT.toDate(),
