@@ -30,16 +30,32 @@ function getEventTypePriority(eventType) {
 }
 
 function isHigherPriority(newEventType, existingEventType) {
-  return getEventTypePriority(newEventType) < getEventTypePriority(existingEventType);
+  return (
+    getEventTypePriority(newEventType) < getEventTypePriority(existingEventType)
+  );
 }
 
-async function logConflict(type, message, sessionId = null, scheduleId = null, cause = "NORMAL") {
+async function logConflict(
+  type,
+  message,
+  sessionId = null,
+  scheduleId = null,
+  cause = "NORMAL",
+) {
   await prisma.conflictLog.create({
     data: { type, message, sessionId, scheduleId, cause },
   });
 }
 
-async function logAlert(type, level, message, venueId = null, date = null, scheduleId = null, cause = "NORMAL") {
+async function logAlert(
+  type,
+  level,
+  message,
+  venueId = null,
+  date = null,
+  scheduleId = null,
+  cause = "NORMAL",
+) {
   await prisma.alertLog.create({
     data: { type, level, message, venueId, date, scheduleId, cause },
   });
@@ -116,8 +132,8 @@ async function checkVenueConflict(
     excludeScheduleId,
   );
 
-  const lowerPriorityOverlapping = overlapping.filter(
-    (sch) => isHigherPriority(eventType, sch.eventType),
+  const lowerPriorityOverlapping = overlapping.filter((sch) =>
+    isHigherPriority(eventType, sch.eventType),
   );
   const sameOrHigherOverlapping = overlapping.filter(
     (sch) => !isHigherPriority(eventType, sch.eventType),
@@ -136,9 +152,15 @@ async function checkVenueConflict(
     };
   }
 
-  if (overlapping.length >= maxConcurrent && lowerPriorityOverlapping.length > 0) {
+  if (
+    overlapping.length >= maxConcurrent &&
+    lowerPriorityOverlapping.length > 0
+  ) {
     const names = overlapping
-      .map((s) => `${s.session?.name}(${EVENT_TYPE_LABEL[s.eventType] || s.eventType})`)
+      .map(
+        (s) =>
+          `${s.session?.name}(${EVENT_TYPE_LABEL[s.eventType] || s.eventType})`,
+      )
       .filter(Boolean);
     return {
       valid: false,
@@ -173,9 +195,7 @@ async function checkVenueConflictWithTx(
   );
 
   if (overlapping.length >= maxConcurrent) {
-    const names = overlapping
-      .map((s) => s.session?.name)
-      .filter(Boolean);
+    const names = overlapping.map((s) => s.session?.name).filter(Boolean);
     return {
       valid: false,
       reason: `场地${venue.name}该时段已同时安排${overlapping.length}个场次(${names.join(", ")})，时间存在交叉，已达最大并发数${maxConcurrent}`,
@@ -522,9 +542,10 @@ async function findNextAvailableSlotForSchedule(
     where: { id: schedule.sessionId },
     include: { category: true, team: true },
   });
-  const duration = session?.duration || schedule.endTime
-    ? dayjs(schedule.endTime).diff(dayjs(schedule.startTime), "minute")
-    : 10;
+  const duration =
+    session?.duration || schedule.endTime
+      ? dayjs(schedule.endTime).diff(dayjs(schedule.startTime), "minute")
+      : 10;
 
   const allTimeSlots = await tx.venueTimeSlot.findMany({
     include: { venue: true },
@@ -656,7 +677,12 @@ async function findNextAvailableSlotForScheduleStandalone(
       if (!venueConflict.valid) continue;
 
       if (session) {
-        const restCheck = await checkPlayerRest(session, startDT, endDT, schedule.id);
+        const restCheck = await checkPlayerRest(
+          session,
+          startDT,
+          endDT,
+          schedule.id,
+        );
         if (!restCheck.valid) continue;
       }
 
@@ -779,7 +805,8 @@ async function preemptAndRescheduleWithPlan(
       preemptorScheduleId: preemptorSchedule?.id || 0,
       preemptedScheduleId: target.id,
       preemptorEventType: preemptorSession?.eventType || "COMPETITION",
-      preemptedEventType: target.eventType || targetSession?.eventType || "COMPETITION",
+      preemptedEventType:
+        target.eventType || targetSession?.eventType || "COMPETITION",
       preemptorPriority: preemptorSession?.priority || 2,
       preemptedPriority: target.priority || targetSession?.priority || 2,
       venueId: target.venueId,
@@ -844,9 +871,9 @@ async function scheduleSession(sessionId, venueId, timeSlotId, startTime) {
   let preemptionResult = { preempted: [], rescheduled: [] };
 
   if (!venueConflict.valid && venueConflict.preemptable) {
-    const sortedLowerPriority = (venueConflict.lowerPrioritySchedules || []).sort(
-      (a, b) => (b.priority || 0) - (a.priority || 0),
-    );
+    const sortedLowerPriority = (
+      venueConflict.lowerPrioritySchedules || []
+    ).sort((a, b) => (b.priority || 0) - (a.priority || 0));
 
     const toPreempt = sortedLowerPriority.slice(0, 1);
 
@@ -856,7 +883,10 @@ async function scheduleSession(sessionId, venueId, timeSlotId, startTime) {
         where: { id: target.sessionId },
         include: { category: true, team: true },
       });
-      const newSlot = await findNextAvailableSlotForScheduleStandalone(target, false);
+      const newSlot = await findNextAvailableSlotForScheduleStandalone(
+        target,
+        false,
+      );
       preemptionPlans.push({
         schedule: target,
         session: targetSession,
@@ -864,44 +894,64 @@ async function scheduleSession(sessionId, venueId, timeSlotId, startTime) {
       });
     }
 
-    const txResult = await prisma.$transaction(async (tx) => {
-      const { rescheduledSessions, pendingLogs, pendingConflictLogs } = await preemptAndRescheduleWithPlan(
-        tx,
-        null,
-        preemptionPlans,
-        session,
-      );
+    const txResult = await prisma.$transaction(
+      async (tx) => {
+        const { rescheduledSessions, pendingLogs, pendingConflictLogs } =
+          await preemptAndRescheduleWithPlan(
+            tx,
+            null,
+            preemptionPlans,
+            session,
+          );
 
-      const schedule = await tx.schedule.create({
-        data: {
-          sessionId,
-          venueId,
-          timeSlotId,
-          startTime: startDT.toDate(),
-          endTime: endDT.toDate(),
-          eventType: session.eventType,
-          priority: session.priority,
-        },
-        include: {
-          session: { include: { category: true, team: true } },
-          venue: true,
-          timeSlot: true,
-        },
-      });
+        const schedule = await tx.schedule.create({
+          data: {
+            sessionId,
+            venueId,
+            timeSlotId,
+            startTime: startDT.toDate(),
+            endTime: endDT.toDate(),
+            eventType: session.eventType,
+            priority: session.priority,
+          },
+          include: {
+            session: { include: { category: true, team: true } },
+            venue: true,
+            timeSlot: true,
+          },
+        });
 
-      await tx.session.update({
-        where: { id: sessionId },
-        data: { status: "SCHEDULED" },
-      });
+        await tx.session.update({
+          where: { id: sessionId },
+          data: { status: "SCHEDULED" },
+        });
 
-      return { schedule, rescheduledSessions, preempted: toPreempt, pendingLogs, pendingConflictLogs };
-    }, { timeout: 30000 });
+        return {
+          schedule,
+          rescheduledSessions,
+          preempted: toPreempt,
+          pendingLogs,
+          pendingConflictLogs,
+        };
+      },
+      { timeout: 30000 },
+    );
 
     for (const log of txResult.pendingLogs) {
-      try { await logPreemption(log); } catch (e) {}
+      try {
+        await logPreemption(log);
+      } catch (e) {}
     }
     for (const clog of txResult.pendingConflictLogs) {
-      try { await logConflict(clog.type, clog.message, clog.sessionId, clog.scheduleId, clog.cause); } catch (e) {}
+      try {
+        await logConflict(
+          clog.type,
+          clog.message,
+          clog.sessionId,
+          clog.scheduleId,
+          clog.cause,
+        );
+      } catch (e) {}
     }
 
     createdSchedule = txResult.schedule;
@@ -1056,7 +1106,13 @@ async function updateSessionDuration(sessionId, newDuration) {
     affectedSchedules.push(sch);
   }
 
-  const tx = await prisma.$transaction(async (tx) => {
+  const venueDateSet = new Set();
+  for (const sch of affectedSchedules) {
+    venueDateSet.add(`${sch.venueId}-${formatDate(sch.startTime)}`);
+  }
+
+  let rescheduleResult = null;
+  await prisma.$transaction(async (tx) => {
     await tx.session.update({
       where: { id: sessionId },
       data: { duration: newDuration },
@@ -1100,12 +1156,28 @@ async function updateSessionDuration(sessionId, newDuration) {
       });
     }
 
-    await rescheduleAfter(affectedSchedules, tx);
+    rescheduleResult = await rescheduleAfter(affectedSchedules, tx);
+    for (const vd of rescheduleResult.affectedVenueDates) {
+      venueDateSet.add(`${vd.venueId}-${vd.dateStr}`);
+    }
 
     return true;
   });
 
-  return tx;
+  for (const key of venueDateSet) {
+    const [venueId, dateStr] = key.split("-");
+    try {
+      await checkVenueOverloadAlert(parseInt(venueId), dateStr);
+    } catch (e) {}
+  }
+
+  return {
+    updated: true,
+    rescheduleDetails: {
+      conflictCount: rescheduleResult?.revalidateResult?.conflicts?.length || 0,
+      conflicts: rescheduleResult?.revalidateResult?.conflicts || [],
+    },
+  };
 }
 
 async function cancelSession(sessionId) {
@@ -1116,7 +1188,12 @@ async function cancelSession(sessionId) {
   if (!session) throw new Error("场次不存在");
 
   const affectedSchedules = [...session.schedules];
+  const venueDateSet = new Set();
+  for (const sch of affectedSchedules) {
+    venueDateSet.add(`${sch.venueId}-${formatDate(sch.startTime)}`);
+  }
 
+  let rescheduleResult = null;
   await prisma.$transaction(async (tx) => {
     for (const sch of session.schedules) {
       await tx.schedule.delete({ where: { id: sch.id } });
@@ -1127,14 +1204,33 @@ async function cancelSession(sessionId) {
       data: { status: "CANCELLED" },
     });
 
-    await rescheduleAfter(affectedSchedules, tx);
+    rescheduleResult = await rescheduleAfter(affectedSchedules, tx);
+    for (const vd of rescheduleResult.affectedVenueDates) {
+      venueDateSet.add(`${vd.venueId}-${vd.dateStr}`);
+    }
   });
 
-  return { message: "场次已取消，后续场次已顺延重排" };
+  for (const key of venueDateSet) {
+    const [venueId, dateStr] = key.split("-");
+    try {
+      await checkVenueOverloadAlert(parseInt(venueId), dateStr);
+    } catch (e) {}
+  }
+
+  const conflictCount =
+    rescheduleResult?.revalidateResult?.conflicts?.length || 0;
+  return {
+    message: "场次已取消，后续场次已顺延重排",
+    rescheduleDetails: {
+      conflictCount,
+      conflicts: rescheduleResult?.revalidateResult?.conflicts || [],
+    },
+  };
 }
 
 async function rescheduleAfter(changedSchedules, tx) {
-  if (changedSchedules.length === 0) return;
+  if (changedSchedules.length === 0)
+    return { affectedVenueDates: [], affectedPlayerIds: [] };
 
   const byVenueAndDate = {};
   for (const sch of changedSchedules) {
@@ -1143,9 +1239,14 @@ async function rescheduleAfter(changedSchedules, tx) {
     byVenueAndDate[key].push(sch);
   }
 
+  const affectedVenueDates = [];
+  const affectedScheduleIds = [];
+  const rescheduledSessionIds = new Set();
+
   for (const key of Object.keys(byVenueAndDate)) {
     const [venueId, dateStr] = key.split("-");
     const venueIdNum = parseInt(venueId);
+    affectedVenueDates.push({ venueId: venueIdNum, dateStr });
 
     const timeSlots = await tx.venueTimeSlot.findMany({
       where: { venueId: venueIdNum, date: dayjs(dateStr).toDate() },
@@ -1220,6 +1321,8 @@ async function rescheduleAfter(changedSchedules, tx) {
               where: { id: sch.id },
               data: { startTime: newStart, endTime: newEnd },
             });
+            affectedScheduleIds.push(sch.id);
+            if (sch.sessionId) rescheduledSessionIds.add(sch.sessionId);
             cursorEnd = dayjs(newEnd);
           } else {
             cursorEnd = dayjs(sch.endTime);
@@ -1228,11 +1331,163 @@ async function rescheduleAfter(changedSchedules, tx) {
       }
     }
   }
+
+  const affectedPlayerIds = await collectAffectedPlayerIds(
+    tx,
+    Array.from(rescheduledSessionIds),
+  );
+  const revalidateResult = await revalidatePlayerRestGlobal(
+    tx,
+    affectedPlayerIds,
+    affectedScheduleIds,
+  );
+
+  return { affectedVenueDates, affectedPlayerIds, revalidateResult };
+}
+
+async function collectAffectedPlayerIds(tx, sessionIds) {
+  if (sessionIds.length === 0) return [];
+  const sessions = await tx.session.findMany({
+    where: { id: { in: sessionIds }, teamId: { not: null } },
+    select: { teamId: true },
+  });
+  const teamIds = sessions.map((s) => s.teamId).filter(Boolean);
+  if (teamIds.length === 0) return [];
+  const members = await tx.teamPlayer.findMany({
+    where: { teamId: { in: teamIds } },
+    select: { playerId: true },
+  });
+  return [...new Set(members.map((m) => m.playerId))];
+}
+
+async function revalidatePlayerRestGlobal(
+  tx,
+  playerIds,
+  excludedScheduleIds = [],
+) {
+  if (playerIds.length === 0) return { conflicts: [] };
+
+  const conflicts = [];
+  const sessions = await tx.session.findMany({
+    where: {
+      team: { members: { some: { playerId: { in: playerIds } } } },
+      status: "SCHEDULED",
+    },
+    include: {
+      schedules: true,
+      category: true,
+      team: { include: { members: { include: { player: true } } } },
+    },
+  });
+
+  const playerScheduleMap = {};
+  for (const playerId of playerIds) {
+    playerScheduleMap[playerId] = [];
+  }
+
+  for (const session of sessions) {
+    if (!session.team) continue;
+    const sessionPlayerIds = session.team.members.map((m) => m.playerId);
+    const relevantPlayers = sessionPlayerIds.filter((pid) =>
+      playerIds.includes(pid),
+    );
+    if (relevantPlayers.length === 0) continue;
+
+    for (const sch of session.schedules) {
+      for (const pid of relevantPlayers) {
+        playerScheduleMap[pid].push({
+          scheduleId: sch.id,
+          sessionId: session.id,
+          sessionName: session.name,
+          startTime: sch.startTime,
+          endTime: sch.endTime,
+          restInterval: session.category?.restInterval || REST_INTERVAL_DEFAULT,
+          playerIds: relevantPlayers,
+          teamId: session.teamId,
+        });
+      }
+    }
+  }
+
+  for (const playerId of playerIds) {
+    const scheduleList = playerScheduleMap[playerId] || [];
+    scheduleList.sort((a, b) => new Date(a.startTime) - new Date(b.startTime));
+
+    for (let i = 0; i < scheduleList.length - 1; i++) {
+      const curr = scheduleList[i];
+      const next = scheduleList[i + 1];
+      const currEnd = dayjs(curr.endTime);
+      const nextStart = dayjs(next.startTime);
+      const restInterval = Math.min(curr.restInterval, next.restInterval);
+
+      if (nextStart.isBefore(currEnd)) {
+        const gapMinutes = nextStart.diff(currEnd, "minute");
+        const conflict = {
+          type: "PLAYER_REST_NEGATIVE",
+          playerId,
+          schedule1: curr,
+          schedule2: next,
+          gapMinutes,
+          message: `选手场次时间反超，休息间隔为负数(${gapMinutes}分钟): ${curr.sessionName}(${dayjs(curr.startTime).format("HH:mm")}-${dayjs(curr.endTime).format("HH:mm")}) vs ${next.sessionName}(${dayjs(next.startTime).format("HH:mm")}-${dayjs(next.endTime).format("HH:mm")})`,
+        };
+        conflicts.push(conflict);
+        await logConflict(
+          "PLAYER_REST_NEGATIVE",
+          conflict.message,
+          curr.sessionId,
+          curr.scheduleId,
+          "RESCHEDULE",
+        );
+        await logAlert(
+          "PLAYER_REST_NEGATIVE",
+          "error",
+          conflict.message,
+          null,
+          dayjs(curr.startTime).startOf("day").toDate(),
+          curr.scheduleId,
+          "RESCHEDULE",
+        );
+        continue;
+      }
+
+      const gapMinutes = nextStart.diff(currEnd, "minute");
+      if (gapMinutes < restInterval) {
+        const conflict = {
+          type: "PLAYER_REST_INSUFFICIENT",
+          playerId,
+          schedule1: curr,
+          schedule2: next,
+          gapMinutes,
+          requiredMinutes: restInterval,
+          message: `选手休息间隔不足: 仅${gapMinutes}分钟，需${restInterval}分钟 - ${curr.sessionName}(${dayjs(curr.startTime).format("HH:mm")}-${dayjs(curr.endTime).format("HH:mm")}) vs ${next.sessionName}(${dayjs(next.startTime).format("HH:mm")}-${dayjs(next.endTime).format("HH:mm")})`,
+        };
+        conflicts.push(conflict);
+        await logConflict(
+          "PLAYER_REST_INSUFFICIENT",
+          conflict.message,
+          curr.sessionId,
+          curr.scheduleId,
+          "RESCHEDULE",
+        );
+        await logAlert(
+          "PLAYER_REST_INSUFFICIENT",
+          "warning",
+          conflict.message,
+          null,
+          dayjs(curr.startTime).startOf("day").toDate(),
+          curr.scheduleId,
+          "RESCHEDULE",
+        );
+      }
+    }
+  }
+
+  return { conflicts };
 }
 
 async function checkVenueOverloadAlert(venueId, dateStr) {
   const venue = await prisma.venue.findUnique({ where: { id: venueId } });
-  if (!venue) return;
+  if (!venue) return { utilizationRate: 0, isOverloaded: false };
 
   const timeSlots = await prisma.venueTimeSlot.findMany({
     where: { venueId, date: dayjs(dateStr).toDate() },
@@ -1253,16 +1508,39 @@ async function checkVenueOverloadAlert(venueId, dateStr) {
     }
   }
 
-  if (
-    totalSlotMinutes > 0 &&
-    usedMinutes / totalSlotMinutes >= VENUE_OVERLOAD_THRESHOLD
-  ) {
+  const utilizationRate =
+    totalSlotMinutes > 0 ? usedMinutes / totalSlotMinutes : 0;
+  const isOverloaded = utilizationRate >= VENUE_OVERLOAD_THRESHOLD;
+
+  const recentOverloadAlert = await prisma.alertLog.findFirst({
+    where: {
+      venueId,
+      date: dayjs(dateStr).startOf("day").toDate(),
+      type: "VENUE_OVERLOAD",
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
+  if (isOverloaded) {
     await logAlert(
       "VENUE_OVERLOAD",
       "warning",
-      `场地 ${venue.name} 在 ${dateStr} 利用率达 ${((usedMinutes / totalSlotMinutes) * 100).toFixed(1)}%，接近满载`,
+      `场地 ${venue.name} 在 ${dateStr} 利用率达 ${(utilizationRate * 100).toFixed(1)}%，接近满载`,
       venueId,
       dayjs(dateStr).toDate(),
+    );
+  } else if (
+    recentOverloadAlert &&
+    utilizationRate < VENUE_OVERLOAD_THRESHOLD
+  ) {
+    await logAlert(
+      "VENUE_OVERLOAD_RELEASED",
+      "info",
+      `场地 ${venue.name} 在 ${dateStr} 利用率已降至 ${(utilizationRate * 100).toFixed(1)}%，过载状态解除，已释放空位`,
+      venueId,
+      dayjs(dateStr).toDate(),
+      null,
+      "RESCHEDULE",
     );
   }
 
@@ -1275,6 +1553,8 @@ async function checkVenueOverloadAlert(venueId, dateStr) {
       dayjs(dateStr).toDate(),
     );
   }
+
+  return { utilizationRate, isOverloaded, usedMinutes, totalSlotMinutes };
 }
 
 module.exports = {

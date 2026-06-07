@@ -6,8 +6,11 @@ const {
   checkVenueConflict,
   checkPlayerRest,
   checkTimeSlotFit,
+  rescheduleAfter,
+  checkVenueOverloadAlert,
 } = require("../services/schedulingService");
 const dayjs = require("dayjs");
+const { formatDate } = require("../utils/time");
 
 const router = express.Router();
 
@@ -183,19 +186,42 @@ router.delete("/:id", async (req, res) => {
     });
     if (!schedule) return res.status(404).json({ error: "排程不存在" });
 
-    await prisma.schedule.delete({ where: { id: parseInt(req.params.id) } });
+    const venueId = schedule.venueId;
+    const dateStr = formatDate(schedule.startTime);
+    const affectedSchedules = [schedule];
 
-    const remaining = await prisma.schedule.count({
-      where: { sessionId: schedule.sessionId },
-    });
-    if (remaining === 0) {
-      await prisma.session.update({
-        where: { id: schedule.sessionId },
-        data: { status: "PENDING" },
+    let rescheduleResult = null;
+    await prisma.$transaction(async (tx) => {
+      await tx.schedule.delete({ where: { id: parseInt(req.params.id) } });
+
+      const remaining = await tx.schedule.count({
+        where: { sessionId: schedule.sessionId },
       });
-    }
+      if (remaining === 0) {
+        await tx.session.update({
+          where: { id: schedule.sessionId },
+          data: { status: "PENDING" },
+        });
+      }
 
-    res.json({ message: "排程已删除" });
+      rescheduleResult = await rescheduleAfter(affectedSchedules, tx);
+    });
+
+    try {
+      await checkVenueOverloadAlert(venueId, dateStr);
+      for (const vd of rescheduleResult?.affectedVenueDates || []) {
+        await checkVenueOverloadAlert(vd.venueId, vd.dateStr);
+      }
+    } catch (e) {}
+
+    res.json({
+      message: "排程已删除，后续场次已顺延重排",
+      rescheduleDetails: {
+        conflictCount:
+          rescheduleResult?.revalidateResult?.conflicts?.length || 0,
+        conflicts: rescheduleResult?.revalidateResult?.conflicts || [],
+      },
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
